@@ -528,6 +528,136 @@ WHERE ar.updated_at >= :from AND ar.updated_at < :to
 ORDER BY ar.updated_at;
 ```
 
+### 6.1 Reporting extracts with current resource names
+
+The recipes above identify resources only by `resource_id`. Reporting usually needs a recognisable
+name, and ReMI holds two:
+
+- **Current submission resource name**: `resource_details.resource_name` on the resource's latest
+  accepted, non-withdrawn submission. It is resolved through `latest_submission_detail_view`, so it
+  picks "latest" in the same way as the rest of ReMI's reporting.
+- **Current regulator reporting resource name**: `regulator_reporting_information.resource_name`.
+  This is held against the resource *group*, not the resource, so it is reached through
+  `resource_group_links` and is `NULL` for a resource that is not in a group.
+
+Both names are **current values joined onto historical rows**. The submission pipeline is not
+Envers-audited (see section 2.3), so these queries do not show what a resource was called at the time
+of each change. They show what it is called now, which is what makes the rows recognisable in a report.
+
+A resource linked to more than one resource group produces one row per group. Each recipe assumes one
+group per resource.
+
+**Tracking history: resources tracked or untracked as undeveloped discoveries.** One row per change
+to the `is_undeveloped_discovery` flag.
+
+```sql
+WITH flag_history AS (
+    SELECT
+        ud_aud.id                       AS undeveloped_discovery_id,
+        ud_aud.resource_id,
+        ud_aud.rev,
+        ud_aud.revtype,
+        ud_aud.is_undeveloped_discovery
+    FROM remi.undeveloped_discoveries_aud ud_aud
+)
+SELECT
+    fh.resource_id,
+    lsd.type                            AS resource_type,
+    rd.resource_name                    AS current_submission_resource_name,
+    rri.resource_name                   AS current_regulator_reporting_resource_name,
+    fh.undeveloped_discovery_id,
+    fh.rev,
+    ar.updated_at                       AS revision_timestamp,
+    ar.updated_by_user_id,              -- Energy Portal WUA id
+    fh.is_undeveloped_discovery,
+    CASE
+        WHEN fh.is_undeveloped_discovery IS TRUE    THEN 'TRACKED'
+        WHEN fh.is_undeveloped_discovery IS FALSE   THEN 'UNTRACKED'
+        ELSE 'NOT_ANSWERED'
+    END                                 AS tracking_change
+FROM flag_history fh
+JOIN remi.audit_revisions ar
+    ON ar.rev = fh.rev
+LEFT JOIN remi.latest_submission_detail_view lsd
+    ON lsd.resource_id = fh.resource_id
+LEFT JOIN remi.resource_details rd
+    ON rd.submission_detail_id = lsd.latest_submission_detail_id
+LEFT JOIN remi.resource_group_links rgl
+    ON rgl.resource_id = fh.resource_id
+LEFT JOIN remi.regulator_reporting_information rri
+    ON rri.resource_group_id = rgl.resource_group_id
+ORDER BY
+    current_submission_resource_name,
+    fh.undeveloped_discovery_id,
+    fh.rev;
+```
+
+**Information history: undeveloped discovery information changes over time.** One row per audit
+revision of each `undeveloped_discovery_information` record, with every audited column.
+
+```sql
+SELECT
+    ud.resource_id,
+    lsd.type                                   AS resource_type,
+    rd.resource_name                           AS current_submission_resource_name,
+    rri.resource_name                          AS current_regulator_reporting_resource_name,
+    udi_aud.undeveloped_discovery_id,
+    udi_aud.id                                 AS undeveloped_discovery_information_id,
+    ar.rev,
+    ar.updated_at                              AS revision_timestamp,
+    CASE udi_aud.revtype
+        WHEN 0 THEN 'CREATED'
+        WHEN 1 THEN 'UPDATED'
+    END                                        AS change_type,
+    ar.updated_by_user_id,                     -- Energy Portal WUA id
+    udi_aud.status,
+    udi_aud.information_date,
+    udi_aud.oil_in_place_p50,
+    udi_aud.oil_recoverable_one_c,
+    udi_aud.oil_recoverable_two_c,
+    udi_aud.oil_recoverable_three_c,
+    udi_aud.gas_in_place_p50,
+    udi_aud.gas_recoverable_one_c,
+    udi_aud.gas_recoverable_two_c,
+    udi_aud.gas_recoverable_three_c,
+    udi_aud.oil_equivalent_recoverable_one_c,
+    udi_aud.oil_equivalent_recoverable_two_c,
+    udi_aud.oil_equivalent_recoverable_three_c,
+    udi_aud.percentage_gas,
+    udi_aud.difference_reason,
+    udi_aud.provided_discovery_complexity,
+    udi_aud.viscosity_range,
+    udi_aud.vertical_heterogeneity_range,
+    udi_aud.areal_density_range,
+    udi_aud.structural_complexity_range,
+    udi_aud.calculated_complexity
+FROM remi.undeveloped_discovery_information_aud udi_aud
+JOIN remi.audit_revisions ar
+    ON ar.rev = udi_aud.rev
+JOIN remi.undeveloped_discoveries ud
+    ON ud.id = udi_aud.undeveloped_discovery_id
+LEFT JOIN remi.latest_submission_detail_view lsd
+    ON lsd.resource_id = ud.resource_id
+LEFT JOIN remi.resource_details rd
+    ON rd.submission_detail_id = lsd.latest_submission_detail_id
+LEFT JOIN remi.resource_group_links rgl
+    ON rgl.resource_id = ud.resource_id
+LEFT JOIN remi.regulator_reporting_information rri
+    ON rri.resource_group_id = rgl.resource_group_id
+ORDER BY
+    current_submission_resource_name,
+    udi_aud.undeveloped_discovery_id,
+    udi_aud.information_date,
+    ar.rev;
+```
+
+Points to note when reading the output:
+
+- **`change_type` has no `DELETED` value.** Undeveloped discovery records are never physically
+  deleted, and the join to the live `undeveloped_discoveries` table relies on that. A withdrawal shows
+  up as `UPDATED` with `status` changing to `DELETED` (see section 3.2). Do not filter on
+  `status = 'EXTANT'` here, or withdrawals disappear from the trail.
+
 ---
 
 ## 7. Checklist before you publish a number
